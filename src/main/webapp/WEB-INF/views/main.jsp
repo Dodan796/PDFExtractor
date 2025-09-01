@@ -101,9 +101,7 @@
             </div>
           </div>
         </form>
-
         <div class="hint" style="margin-top:10px;">
-          서버 엔드포인트는 <code>/brc/upload.do</code>로 가정했습니다. 필요 시 Controller 매핑에 맞게 변경하세요.
         </div>
       </div>
     </section>

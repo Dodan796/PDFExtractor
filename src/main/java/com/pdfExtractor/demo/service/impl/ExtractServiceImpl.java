@@ -1,6 +1,7 @@
-package com.pdfExtractor.demo.service;
+package com.pdfExtractor.demo.service.impl;
 
 import com.pdfExtractor.demo.dto.ExtractDTO;
+import com.pdfExtractor.demo.service.ExtractService;
 import net.sourceforge.tess4j.ITesseract;
 import net.sourceforge.tess4j.Tesseract;
 import net.sourceforge.tess4j.TesseractException;
