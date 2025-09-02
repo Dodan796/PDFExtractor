@@ -1,175 +1,180 @@
-// main.js
+// /js/main.js
 'use strict';
 
-function initPdfExtractor() {
-  // 서버 경로 (외장 톰캣 컨텍스트 대응을 위해 JSP에서 주입 가능)
-  const EXTRACT_URL = window.EXTRACT_URL || '/extract/pdfText';
+(function () {
+  // 엔드포인트
+  const EXTRACT_URL = '/extract/pdfText';   // PDF 추출 Controller
+  const SAVE_URL    = '/brc/save';          // PDF 추출 Info 저장 Controller
 
-  // DOM refs
+  // DOM
   const pdfInput       = document.getElementById('pdfInput');
   const pdfViewer      = document.getElementById('pdfViewer');
   const pdfPlaceholder = document.getElementById('pdfPlaceholder');
   const fileName       = document.getElementById('fileName');
   const btnReset       = document.getElementById('btnReset');
-  const btnExtract     = document.getElementById('btnDownload'); // 'PDF 추출' 버튼
+  const btnExtract     = document.getElementById('btnExtract');
+  const btnSave        = document.getElementById('btnSave');
   const uploadError    = document.getElementById('uploadError');
   const uploadOk       = document.getElementById('uploadOk');
-  const form           = document.getElementById('brcForm');
+  const brcForm        = document.getElementById('brcForm');
+  const pageContainer  = document.getElementById('pageContainer');
 
-  // Form fields (id는 화면, name은 서버 수신 키)
-  const brcNoEl        = document.getElementById('brcNo');        // name="brcNo"
-  const corpNameEl     = document.getElementById('corpName');     // name="corpName"
-  const repNameEl      = document.getElementById('repName');      // name="repName"
-  const corpNoEl       = document.getElementById('corpNo');       // name="corpNo"
-  const hqAddressEl    = document.getElementById('hqAddress');    // name="hqAddress"
-  const busiTypeEl = document.getElementById('busiType');         // name="busiType"
-  const busiItemEl = document.getElementById('busiItem');         // name="busiItem"
+  const brcNoEl     = document.getElementById('brcNo');
+  const corpNameEl  = document.getElementById('corpName');
+  const repNameEl   = document.getElementById('repName');
+  const corpNoEl    = document.getElementById('corpNo');
+  const hqAddressEl = document.getElementById('hqAddress');
+  const busiTypeEl  = document.getElementById('busiType');
+  const busiItemEl  = document.getElementById('busiItem');
 
-  if (!pdfInput || !pdfViewer || !pdfPlaceholder) return;
+  //  오버레이 타겟
+  const rightCard = document.getElementById('rightCard');
+  const cardDim   = document.getElementById('cardDim');
+  const dimText   = document.getElementById('dimText');
 
-  let objectUrl = null;
-  const MAX_SIZE = 50 * 1024 * 1024; // 50MB
+  function show(el, yes) { if (el) el.style.display = yes ? '' : 'none'; }
+  function resetMessages() { show(uploadError, false); show(uploadOk, false); }
 
-  // ====== 헬퍼 ======
-  function clearPreview() {
-    if (objectUrl) { URL.revokeObjectURL(objectUrl); objectUrl = null; }
+  //  섹션 바쁨 상태 토글
+  function setBusy(isBusy, text) {
+    if (!rightCard || !cardDim || !dimText) return;
+    rightCard.classList.toggle('busy', !!isBusy);
+    rightCard.setAttribute('aria-busy', isBusy ? 'true' : 'false');
+
+    if (isBusy) {
+      dimText.textContent = text || '처리중입니다…';
+      cardDim.classList.add('show');
+      cardDim.setAttribute('aria-hidden', 'false');
+      if (btnExtract) btnExtract.disabled = true;
+      if (btnSave)    btnSave.disabled = true;
+    } else {
+      cardDim.classList.remove('show');
+      cardDim.setAttribute('aria-hidden', 'true');
+      if (btnExtract) btnExtract.disabled = !(pdfInput && pdfInput.files && pdfInput.files.length > 0);
+      if (btnSave)    btnSave.disabled = false;
+    }
+  }
+
+  // 파일 선택
+  pdfInput?.addEventListener('change', () => {
+    resetMessages();
+    if (pdfInput.files && pdfInput.files.length > 0) {
+      const file = pdfInput.files[0];
+      fileName.textContent = file.name;
+      if (btnExtract) btnExtract.disabled = false;
+
+      const url = URL.createObjectURL(file);
+      pdfViewer.src = url;
+      pdfViewer.style.display = '';
+      pdfPlaceholder.style.display = 'none';
+      show(uploadOk, true);
+    } else {
+      fileName.textContent = '선택된 파일 없음';
+      if (btnExtract) btnExtract.disabled = true;
+
+      pdfViewer.src = '';
+      pdfViewer.style.display = 'none';
+      pdfPlaceholder.style.display = '';
+      show(uploadError, true);
+    }
+  });
+
+  // 초기화
+  btnReset?.addEventListener('click', () => {
+    if (!confirm('초기화 하시겠습니까?')) return;
+
+    resetMessages();
+    if (pdfInput) pdfInput.value = '';
+    fileName.textContent = '선택된 파일 없음';
+    if (btnExtract) btnExtract.disabled = true;
+
+    try { if (pdfViewer.src && pdfViewer.src.startsWith('blob:')) URL.revokeObjectURL(pdfViewer.src); } catch (e) {}
+
     pdfViewer.src = '';
     pdfViewer.style.display = 'none';
-    pdfPlaceholder.style.display = 'flex';
-    if (fileName) fileName.textContent = '선택된 파일 없음';
-    if (btnExtract) { btnExtract.disabled = true; btnExtract.textContent = 'PDF 추출'; }
-    if (uploadOk) uploadOk.style.display = 'none';
-    if (uploadError) { uploadError.textContent = '파일을 선택해 주세요.'; uploadError.style.display = 'none'; }
+    pdfPlaceholder.style.display = '';
+    brcForm.reset();
+  });
 
-    [brcNoEl, corpNameEl, repNameEl, corpNoEl, hqAddressEl, busiTypeEl, busiItemEl]
-      .forEach(el => el && (el.value = ''));
-  }
-
-  function getFirstNonEmpty(...vals) {
-    for (const v of vals) {
-      if (typeof v === 'string' && v.trim().length > 0) return v.trim();
+  // 추출
+  btnExtract?.addEventListener('click', async () => {
+    resetMessages();
+    if (!pdfInput.files || pdfInput.files.length === 0) {
+      show(uploadError, true);
+      alert('PDF 파일을 먼저 선택해 주세요.');
+      return;
     }
-    return '';
-  }
-
-  function populateFields(data) {
-    // 서버에서 내려오는 키 네이밍을 폭넓게 허용 (camel/snake/alias)
-    const brcNo     = getFirstNonEmpty(data.brcNo, data.brc_no);
-    const corpName  = getFirstNonEmpty(data.corpName, data.corp_name);
-    const repName   = getFirstNonEmpty(data.repName, data.rep_name);
-    const corpNo    = getFirstNonEmpty(data.corpNo, data.corp_no);
-    const hqAddress = getFirstNonEmpty(data.hqAddress, data.hq_address, data.address);
-
-    // 업태/종목: DTO는 busiType/busiItem, 화면 name도 busiType/busiItem으로 맞춤
-    const busiType  = getFirstNonEmpty(data.busiType, data.busiType, data.business_type, data.type);
-    const busiItem  = getFirstNonEmpty(data.busiItem, data.busiItem, data.business_item, data.item);
-
-    if (brcNoEl)        brcNoEl.value        = brcNo;
-    if (corpNameEl)     corpNameEl.value     = corpName;
-    if (repNameEl)      repNameEl.value      = repName;
-    if (corpNoEl)       corpNoEl.value       = corpNo;
-    if (hqAddressEl)    hqAddressEl.value    = hqAddress;
-    if (busiTypeEl) busiTypeEl.value = busiType;
-    if (busiItemEl) busiItemEl.value = busiItem;
-  }
-
-  async function extractFromPdf(file) {
     const fd = new FormData();
-    fd.append('pdfFile', file); // 컨트롤러: @RequestParam("pdfFile") MultipartFile pdfFile
+    fd.append('pdfFile', pdfInput.files[0]);
 
-    const resp = await fetch(EXTRACT_URL, { method: 'POST', body: fd });
-    if (!resp.ok) throw new Error(`추출 실패: ${resp.status}`);
-    return resp.json(); // ExtractDTO JSON
-  }
-
-  // ====== 이벤트 ======
-  pdfInput.addEventListener('change', function () {
-    clearPreview();
-
-    const file = pdfInput.files && pdfInput.files[0];
-    if (!file) { uploadError && (uploadError.style.display = 'block'); return; }
-
-    // 용량 체크
-    if (file.size > MAX_SIZE) {
-      if (uploadError) {
-        uploadError.textContent = `파일이 너무 큽니다. 최대 ${(MAX_SIZE / (1024 * 1024))}MB까지 업로드 가능합니다.`;
-        uploadError.style.display = 'block';
-      }
-      pdfInput.value = '';
-      return;
-    }
-
-    if (file.type !== 'application/pdf') {
-      if (uploadError) {
-        uploadError.textContent = 'PDF 파일만 선택 가능합니다.';
-        uploadError.style.display = 'block';
-      }
-      return;
-    }
-
-    if (fileName) fileName.textContent = file.name;
-    objectUrl = URL.createObjectURL(file);
-    pdfViewer.src = objectUrl;
-    pdfViewer.style.display = 'block';
-    pdfPlaceholder.style.display = 'none';
-    if (btnExtract) btnExtract.disabled = false;
-
-    if (uploadError) uploadError.style.display = 'none';
-    if (uploadOk) {
-      uploadOk.style.display = 'block';
-      uploadOk.textContent = '파일이 준비되었습니다. [PDF 추출]을 누르면 입력칸이 자동 채워집니다.';
-    }
-  });
-
-  btnReset?.addEventListener('click', function () {
-    form?.reset();
-    clearPreview();
-  });
-
-  // **추출만** 수행 (저장은 하지 않음)
-  btnExtract?.addEventListener('click', async function () {
-    const file = pdfInput.files && pdfInput.files[0];
-    if (!file) {
-      if (uploadError) {
-        uploadError.textContent = '먼저 PDF 파일을 선택하세요.';
-        uploadError.style.display = 'block';
-      }
-      return;
-    }
-
-    btnExtract.disabled = true;
-    const prevText = btnExtract.textContent;
-    btnExtract.textContent = '추출 중...';
-
+    setBusy(true, '추출중입니다.');
     try {
-      const data = await extractFromPdf(file);
-      console.log('[extract] data:', data); // 디버깅용
+      const res = await fetch(EXTRACT_URL, { method: 'POST', body: fd });
+      if (!res.ok) throw new Error(`추출 실패 (${res.status})`);
+      const data = await res.json().catch(() => ({}));
 
-      // 입력칸 채움
-      populateFields(data);
+      if (data.brcNo)     brcNoEl.value = data.brcNo;
+      if (data.corpName)  corpNameEl.value = data.corpName;
+      if (data.repName)   repNameEl.value = data.repName;
+      if (data.corpNo)    corpNoEl.value = data.corpNo;
+      if (data.hqAddress) hqAddressEl.value = data.hqAddress;
+      if (data.busiType)  busiTypeEl.value = data.busiType;
+      if (data.busiItem)  busiItemEl.value = data.busiItem;
 
-      if (uploadOk) {
-        uploadOk.style.display = 'block';
-        uploadOk.textContent = '추출 완료. 값을 확인/수정 후 [저장]을 눌러주세요.';
+      if (data.pdfUrl) {
+        pdfViewer.src = data.pdfUrl;
+        pdfViewer.style.display = '';
+        pdfPlaceholder.style.display = 'none';
       }
-      if (uploadError) uploadError.style.display = 'none';
-
-    } catch (err) {
-      console.error(err);
-      if (uploadError) {
-        uploadError.textContent = err?.message || '추출 중 오류가 발생했습니다.';
-        uploadError.style.display = 'block';
-      }
+      //  완료 alert 제거
+    } catch (e) {
+      console.error(e);
+      alert('추출 중 오류가 발생했습니다.');
     } finally {
-      btnExtract.disabled = false;
-      btnExtract.textContent = prevText;
+      setBusy(false);
     }
   });
 
-  // 페이지 이탈 시 blob URL 해제
-  window.addEventListener('beforeunload', function () {
-    if (objectUrl) URL.revokeObjectURL(objectUrl);
-  });
-}
+  // 저장
+  btnSave?.addEventListener('click', async () => {
+    resetMessages();
+    if (!pdfInput.files || pdfInput.files.length === 0) {
+      show(uploadError, true);
+      alert('PDF 파일을 먼저 선택해 주세요.');
+      return;
+    }
 
-document.addEventListener('DOMContentLoaded', initPdfExtractor);
+    const fd = new FormData();
+    fd.append('pdfFile', pdfInput.files[0]);
+    fd.append('brcNo',     brcNoEl.value || '');
+    fd.append('corpName',  corpNameEl.value || '');
+    fd.append('repName',   repNameEl.value || '');
+    fd.append('corpNo',    corpNoEl.value || '');
+    fd.append('hqAddress', hqAddressEl.value || '');
+    fd.append('busiType',  busiTypeEl.value || '');
+    fd.append('busiItem',  busiItemEl.value || '');
+
+    setBusy(true, '저장중입니다.');
+    try {
+      const res = await fetch(SAVE_URL, { method: 'POST', body: fd });
+      console.log('[SAVE] status:', res.status, res.statusText);
+
+      // 실패면 서버 메시지 최대한 보여주기
+      if (!res.ok) {
+        let serverMsg = '';
+        try {
+          // 서버가 JSON이면 이쪽, 아니면 text
+          serverMsg = await res.text();
+        } catch (e) {
+        // 필요시 작성
+        }
+        throw new Error(serverMsg || `저장 실패 (${res.status})`);
+      }
+    } catch (e) {
+      console.error('[SAVE] error:', e);
+      alert('저장 중 오류가 발생했습니다.\n' + (e?.message || ''));
+    } finally {
+      setBusy(false);
+    }
+  });
+})();

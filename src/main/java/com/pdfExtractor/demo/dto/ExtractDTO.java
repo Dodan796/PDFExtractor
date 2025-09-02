@@ -1,5 +1,7 @@
 package com.pdfExtractor.demo.dto;
 
+import java.util.regex.Matcher;
+
 public class ExtractDTO {
     private String brcNo;           //등록번호
     private String corpName;        //법인명
@@ -65,4 +67,5 @@ public class ExtractDTO {
     public void setBusiItem(String busiItem) {
         this.busiItem = busiItem;
     }
+
 }

@@ -24,8 +24,18 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+/**
+ * PDF에서 사업자등록증 정보를 추출하는 서비스 구현.
+ * - 1차: PDFBox로 텍스트 추출
+ * - 2차: 텍스트 빈약 시 Tess4J(OCR) 폴백
+ * - 추출 결과를 DTO(등록번호/법인명/대표자/법인등록번호/본점소재지/업태/종목)로 파싱
+ *
+ *
+ */
 @Service
 public class ExtractServiceImpl implements ExtractService {
+
+    /* ============================== Config ============================== */
 
     @Value("${app.ocr.tesseract.datapath:C:/Program Files/Tesseract-OCR/tessdata}")
     private String tessDataPath;
@@ -33,170 +43,196 @@ public class ExtractServiceImpl implements ExtractService {
     @Value("${app.ocr.tesseract.lang:kor+eng}")
     private String tessLang;
 
-    private static final int OCR_DPI   = 450;   // 300~450 권장
-    private static final int MAX_WIDTH = 2000;  // 과도한 이미지 축소 기준
+    /* ============================== Consts ============================== */
+
+    private static final int OCR_DPI = 450;               // 300~450 권장
+    private static final int MAX_IMG_WIDTH = 2000;        // 과대 이미지 축소 기준
+    private static final int MIN_TEXT_LEN = 20;           // 텍스트 PDF 판단 임계치
+    private static final int ADDRESS_MAX_LEN = 800;       // 주소 최대 길이
+    private static final int ADDRESS_MAX_LINES = 6;       // 주소 최대 라인 수
+
+    // 정규식(미리 컴파일)
+    private static final Pattern P_BRC_NO =
+            Pattern.compile("등록번호\\s*:\\s*([0-9]{3}-[0-9]{2}-[0-9]{5})");
+    private static final Pattern P_REP_NAME =
+            Pattern.compile("대표자\\s*:\\s*([\\p{IsHangul}A-Za-z·\\.\\s]{1,40})");
+    private static final Pattern P_CORP_NO =
+            Pattern.compile("법인등록번호\\s*:\\s*([0-9\\-]{8,20})");
+
+    // 라벨/스톱 키워드
+    private static final List<String> LABEL_CORP_NAME =
+            Arrays.asList("법인명\\(단체명\\)", "법인명", "상호", "상  호");
+    private static final List<String> LABEL_ADDR =
+            Arrays.asList("본점 소재지", "본점소재지", "사업장 소재지", "사업장소재지");
+    private static final List<String> STOP_COMMON =
+            Arrays.asList("사업의 종류", "종류", "업태", "업종", "전자세금", "발급사유",
+                    "법인등록번호", "사업자 단위 과세", "대표자", "등록번호", "법인명", "상호");
+    private static final List<String> LABEL_BUSI_TYPE = Arrays.asList("업태");
+    private static final List<String> LABEL_BUSI_ITEM = Arrays.asList("종목");
+    private static final List<String> LABEL_KIND_MERGED = Arrays.asList("사업의 종류", "종류");
+
+    /* ============================== API ============================== */
 
     @Override
     public ExtractDTO extractPdf(MultipartFile pdfFile) throws Exception {
-        String text;
-
-        // PDFBox 3.x: InputStream → RandomAccessReadBuffer 로 포장해서 Loader.loadPDF
-        try (InputStream in = pdfFile.getInputStream();
-             RandomAccessRead rar = new RandomAccessReadBuffer(in);
-             PDDocument document = Loader.loadPDF(rar)) {
-
-            // 1) 텍스트 PDF부터 시도
-            PDFTextStripper stripper = new PDFTextStripper();
-            stripper.setSortByPosition(true);
-            text = stripper.getText(document);
-            text = (text == null) ? "" : text.trim();
-
-            // 2) 텍스트가 너무 적으면(스캔본 가정) Tess4J OCR 폴백
-            if (text.replaceAll("\\s+", "").length() < 20) {
-                PDFRenderer renderer = new PDFRenderer(document);
-                ITesseract tesseract = new Tesseract();
-                tesseract.setDatapath(tessDataPath); // kor.traineddata 위치
-                tesseract.setLanguage(tessLang);     // kor+eng 권장
-
-                StringBuilder ocr = new StringBuilder();
-                for (int i = 0; i < document.getNumberOfPages(); i++) {
-                    BufferedImage src = renderer.renderImageWithDPI(i, OCR_DPI);
-
-                    // 그레이스케일
-                    BufferedImage gray = new BufferedImage(src.getWidth(), src.getHeight(), BufferedImage.TYPE_BYTE_GRAY);
-                    Graphics2D g = gray.createGraphics();
-                    g.drawImage(src, 0, 0, null);
-                    g.dispose();
-                    src.flush();
-
-                    // 과대 이미지 축소
-                    if (gray.getWidth() > MAX_WIDTH) {
-                        int newW = MAX_WIDTH;
-                        int newH = (int) (gray.getHeight() * (newW / (double) gray.getWidth()));
-                        BufferedImage scaled = new BufferedImage(newW, newH, BufferedImage.TYPE_BYTE_GRAY);
-                        Graphics2D g2 = scaled.createGraphics();
-                        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
-                        g2.drawImage(gray, 0, 0, newW, newH, null);
-                        g2.dispose();
-                        gray.flush();
-                        gray = scaled;
-                    }
-
-                    try {
-                        String page = tesseract.doOCR(gray);
-                        if (page != null) ocr.append(page).append('\n');
-                    } catch (TesseractException ignore) {
-                        // 페이지 단위 실패는 무시하고 다음 페이지 진행
-                    } finally {
-                        gray.flush();
-                    }
-                }
-                text = ocr.toString().trim();
-            }
-        }
-
-        // 3) 라인 분리 후 7필드 파싱
-        String[] lines = text.isEmpty() ? new String[0] : text.split("\\R");
+        String text = extractTextFromPdf(pdfFile);
+        String[] lines = text.isBlank() ? new String[0] : text.split("\\R");
         return parseToDto(lines);
     }
 
-    /* ======================= 7필드 파서 ======================= */
+    /* ======================= 1) PDF → 텍스트 ======================= */
+
+    /** 텍스트 PDF 우선, 빈약하면 OCR 폴백 */
+    private String extractTextFromPdf(MultipartFile pdfFile) throws Exception {
+        try (InputStream in = pdfFile.getInputStream();
+             RandomAccessRead rar = new RandomAccessReadBuffer(in);
+             PDDocument doc = Loader.loadPDF(rar)) {
+
+            String text = extractWithPdfBox(doc);
+            if (removeAllSpaces(text).length() >= MIN_TEXT_LEN) return text;
+
+            return extractWithOcr(doc);
+        }
+    }
+
+    private String extractWithPdfBox(PDDocument doc) throws Exception {
+        PDFTextStripper stripper = new PDFTextStripper();
+        stripper.setSortByPosition(true);
+        String t = stripper.getText(doc);
+        return t == null ? "" : t.trim();
+    }
+
+    private String extractWithOcr(PDDocument doc) throws Exception {
+        ITesseract tess = new Tesseract();
+        tess.setDatapath(tessDataPath);
+        tess.setLanguage(tessLang);
+
+        PDFRenderer renderer = new PDFRenderer(doc);
+        StringBuilder out = new StringBuilder();
+
+        for (int i = 0; i < doc.getNumberOfPages(); i++) {
+            BufferedImage page = renderer.renderImageWithDPI(i, OCR_DPI);
+            BufferedImage gray = toGray(page);
+            page.flush();
+
+            BufferedImage img = downscaleIfTooWide(gray, MAX_IMG_WIDTH);
+            if (img != gray) gray.flush();
+
+            try {
+                String pageText = tess.doOCR(img);
+                if (pageText != null) out.append(pageText).append('\n');
+            } catch (TesseractException ignore) {
+                // 페이지 단위 실패는 무시
+            } finally {
+                img.flush();
+            }
+        }
+        return out.toString().trim();
+    }
+
+    private BufferedImage toGray(BufferedImage src) {
+        BufferedImage gray = new BufferedImage(src.getWidth(), src.getHeight(), BufferedImage.TYPE_BYTE_GRAY);
+        Graphics2D g = gray.createGraphics();
+        g.drawImage(src, 0, 0, null);
+        g.dispose();
+        return gray;
+    }
+
+    private BufferedImage downscaleIfTooWide(BufferedImage img, int maxWidth) {
+        if (img.getWidth() <= maxWidth) return img;
+        int newW = maxWidth;
+        int newH = (int) (img.getHeight() * (newW / (double) img.getWidth()));
+        BufferedImage scaled = new BufferedImage(newW, newH, BufferedImage.TYPE_BYTE_GRAY);
+        Graphics2D g2 = scaled.createGraphics();
+        g2.setRenderingHint(RenderingHints.KEY_INTERPOLATION, RenderingHints.VALUE_INTERPOLATION_BILINEAR);
+        g2.drawImage(img, 0, 0, newW, newH, null);
+        g2.dispose();
+        return scaled;
+    }
+
+    /* ======================= 2) 텍스트 → DTO ======================= */
 
     private ExtractDTO parseToDto(String[] ocrLines) {
         ExtractDTO dto = new ExtractDTO();
         if (ocrLines == null || ocrLines.length == 0) return dto;
 
-        String text = normalize(String.join("\n", ocrLines));
+        String text = normalize(joinLines(ocrLines));
 
-        // 1) 등록번호 000-00-00000
-        Matcher m = Pattern.compile("등록번호\\s*:\\s*([0-9]{3}-[0-9]{2}-[0-9]{5})").matcher(text);
-        if (m.find()) dto.setBrcNo(m.group(1));
+        // (1) 등록번호
+        setIfMatch(P_BRC_NO.matcher(text), m -> dto.setBrcNo(m.group(1)));
 
-        // 2) 법인명(단체명)/상호
-        String corpName = grabSingleLineValue(text,
-                Arrays.asList("법인명\\(단체명\\)", "법인명", "상호", "상  호"),
-                Arrays.asList("대표자", "등록번호", "법인등록번호", "본점 소재지", "사업장 소재지", "사업의 종류", "업태", "종목"));
-        if (corpName != null) dto.setCorpName(cleanTail(corpName));
+        // (2) 법인명
+        setIfNotBlank(cleanTail(grabSingleLine(text, LABEL_CORP_NAME, STOP_COMMON)), dto::setCorpName);
 
-        // 3) 대표자
-        m = Pattern.compile("대표자\\s*:\\s*([\\p{IsHangul}A-Za-z·\\.\\s]{1,40})").matcher(text);
-        if (m.find()) dto.setRepName(cleanTail(m.group(1)));
+        // (3) 대표자
+        setIfMatch(P_REP_NAME.matcher(text), m -> dto.setRepName(cleanTail(m.group(1))));
 
-        // 4) 법인등록번호
-        m = Pattern.compile("법인등록번호\\s*:\\s*([0-9\\-]{8,20})").matcher(text);
-        if (m.find()) dto.setCorpNo(cleanTail(m.group(1)));
+        // (4) 법인등록번호
+        setIfMatch(P_CORP_NO.matcher(text), m -> dto.setCorpNo(cleanTail(m.group(1))));
 
-        // 5) 본점소재지(멀티라인: 라벨 감지 시 즉시 중단)
-        String address = grabMultilineValue(text,
-                Arrays.asList("본점 소재지", "본점소재지", "사업장 소재지", "사업장소재지"),
-                Arrays.asList("사업의 종류", "종류", "업태", "업종", "전자세금", "발급사유", "법인등록번호",
-                        "사업자 단위 과세", "대표자", "등록번호", "법인명", "상호"));
-        if (address != null) dto.setHqAddress(cleanTail(address));
+        // (5) 본점소재지(멀티라인: 라벨 등장 시 즉시 중단)
+        setIfNotBlank(cleanTail(grabMultiline(text, LABEL_ADDR, STOP_COMMON)), dto::setHqAddress);
 
-        // 6) 업태/종목
-        String typeOnly = grabSingleLineValue(text,
-                Arrays.asList("업태"),
-                Arrays.asList("종목", "사업의 종류", "본점 소재지", "대표자", "법인등록번호", "등록번호"));
+        // (6) 업태/종목/병합표기
+        String typeOnly = grabSingleLine(text, LABEL_BUSI_TYPE, STOP_COMMON);
+        String itemOnly = grabSingleLine(text, LABEL_BUSI_ITEM, STOP_COMMON);
+        String merged   = grabSingleLine(text, LABEL_KIND_MERGED, STOP_COMMON);
 
-        String itemOnly = grabSingleLineValue(text,
-                Arrays.asList("종목"),
-                Arrays.asList("업태", "사업의 종류", "본점 소재지", "대표자", "법인등록번호", "등록번호"));
+        setIfNotBlank(cleanTail(typeOnly), dto::setBusiType);
+        setIfNotBlank(cleanTail(itemOnly), dto::setBusiItem);
 
-        String merged = grabSingleLineValue(text,
-                Arrays.asList("사업의 종류", "종류"),
-                Arrays.asList("전자세금", "발급사유", "본점 소재지", "대표자", "법인등록번호", "등록번호", "사업장 소재지"));
-
-        if (typeOnly != null) dto.setBusiType(cleanTail(typeOnly));
-        if (itemOnly != null) dto.setBusiItem(cleanTail(itemOnly));
-
-        if (isEmpty(dto.getBusiType()) && isEmpty(dto.getBusiItem()) && merged != null) {
-            String[] ti = splitBusiTypeItem(merged); // '...업' 기준 분리
-            dto.setBusiType(cleanTail(ti[0]));
-            dto.setBusiItem(cleanTail(ti[1]));
+        if (isBlank(dto.getBusiType()) && isBlank(dto.getBusiItem()) && merged != null) {
+            String[] ti = splitBusiTypeItem(merged); // “…업 …” 기준 분리
+            setIfNotBlank(cleanTail(ti[0]), dto::setBusiType);
+            setIfNotBlank(cleanTail(ti[1]), dto::setBusiItem);
         }
 
         trimAll(dto);
         return dto;
     }
 
-    /* =================== 멀티라인(주소) 수집 보강 =================== */
+    /* ========================= Parsing Helpers ========================= */
 
-    /** 라벨 이후부터 다음 라벨/키워드 전까지 여러 줄 수집
-     *  - 라벨 줄을 만나면 괄호 여부와 무관하게 즉시 중단
-     *  - OCR 공백/전각콜론 변형 고려
-     */
-    private String grabMultilineValue(String text, List<String> labels, List<String> stopKeywords) {
-        for (String rawLabel : labels) {
-            String labelQuoted = Pattern.quote(rawLabel);
-            // 동일 줄 값 확보
-            Pattern p = Pattern.compile("(" + labelQuoted + ")\\s*[:：]\\s*([^\\n]*)");
+    /** 같은 줄: 라벨:값 → 값만 반환 (뒤에 다른 라벨이 붙은 경우 차단) */
+    private String grabSingleLine(String text, List<String> labels, List<String> stops) {
+        for (String label : labels) {
+            Pattern p = Pattern.compile("(" + label + ")\\s*:\\s*([^\\n]+)");
             Matcher m = p.matcher(text);
             if (!m.find()) continue;
 
-            String firstVal = m.group(2) == null ? "" : m.group(2).trim();
+            String val = m.group(2).trim();
+            for (String stop : stops) {
+                val = val.replaceAll("\\b" + stop + "\\b.*$", "").trim();
+            }
+            if (!val.isEmpty()) return val;
+        }
+        return null;
+    }
 
-            // 다음 줄부터 스캔
-            int nextPos = m.end();
-            if (nextPos < text.length() && text.charAt(nextPos) == '\n') nextPos++;
+    /** 라벨 줄 이후 여러 줄 수집(다음 라벨/키워드 나오면 즉시 중단) */
+    private String grabMultiline(String text, List<String> labels, List<String> stopKeywords) {
+        for (String raw : labels) {
+            String q = Pattern.quote(raw);
+            Pattern p = Pattern.compile("(" + q + ")\\s*[:：]\\s*([^\\n]*)");
+            Matcher m = p.matcher(text);
+            if (!m.find()) continue;
 
-            StringBuilder sb = new StringBuilder(firstVal);
+            StringBuilder sb = new StringBuilder(safe(m.group(2)));
+            int next = m.end();
+            if (next < text.length() && text.charAt(next) == '\n') next++;
 
-            String rest = nextPos >= text.length() ? "" : text.substring(nextPos);
+            String rest = next >= text.length() ? "" : text.substring(next);
             String[] lines = rest.split("\\n");
 
-            int appendedLines = 0;
+            int appended = 0;
             for (String ln : lines) {
                 String s = ln.trim();
                 if (s.isEmpty()) break;
+                if (isStopLine(s, stopKeywords)) break; // ★ 라벨 감지 즉시 중단
 
-                // ★ 라벨/차단 키워드 감지 시 즉시 중단
-                if (isStopLine(s, stopKeywords)) break;
-
-                sb.append(' ').append(s);
-                appendedLines++;
-
-                // 과도한 길이 방지
-                if (sb.length() > 800 || appendedLines > 6) break;
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(s);
+                if (++appended >= ADDRESS_MAX_LINES || sb.length() >= ADDRESS_MAX_LEN) break;
             }
 
             String val = sb.toString().replaceAll(" +", " ").trim();
@@ -205,45 +241,60 @@ public class ExtractServiceImpl implements ExtractService {
         return null;
     }
 
-    /** 다음 라벨/차단 키워드 여부 판단 (OCR 공백/콜론 변형까지 고려) */
-    private boolean isStopLine(String line, List<String> stopKeywords) {
-        if (line == null) return false;
-
-        // 공백류/전각콜론 등을 정규화해서 비교
-        String norm = line
-                .replaceAll("[\\s\\u00A0\\u2000-\\u200B]+", "") // 모든 공백류 제거
+    /** 다음 줄이 라벨/차단 키워드인지(공백/전각콜론 변형 고려) */
+    private boolean isStopLine(String line, List<String> stops) {
+        String norm = removeAllSpaces(line)
                 .replace('：', ':')
                 .replace("::", ":")
-                .replaceAll("^[:]+", "") // 앞쪽 콜론 제거
+                .replaceAll("^[:]+", "")
                 .toLowerCase();
 
-        // 흔한 라벨들
-        String[] stopHeads = {
+        String[] heads = {
                 "대표자:", "등록번호:", "법인등록번호:",
                 "사업의종류:", "종류:", "업태:", "업종:",
                 "전자세금", "발급사유", "사업자단위과세",
                 "법인명:", "상호:"
         };
-
-        for (String head : stopHeads) {
-            String h = head.replaceAll("\\s+", "");
-            if (norm.startsWith(h)) return true; // 줄 시작이 라벨이면 중단
+        for (String h : heads) {
+            if (norm.startsWith(removeAllSpaces(h))) return true;
         }
-
-        // 키워드 포함(보수적으로)
-        if (stopKeywords != null) {
-            for (String kw : stopKeywords) {
-                if (kw == null || kw.isEmpty()) continue;
-                String nkw = kw.replaceAll("\\s+", "");
-                if (!nkw.isEmpty() && norm.contains(nkw)) return true;
+        if (stops != null) {
+            for (String kw : stops) {
+                String k = removeAllSpaces(kw);
+                if (!k.isEmpty() && norm.contains(k)) return true;
             }
         }
         return false;
     }
 
-    /* ========================= 공통 유틸 ========================= */
+    /** “정보통신업 소프트웨어개발” → [“정보통신업”, “소프트웨어개발”] */
+    private String[] splitBusiTypeItem(String merged) {
+        String s = merged == null ? "" : merged.trim().replaceAll(" +", " ");
+        if (s.isEmpty()) return new String[]{null, null};
 
-    /** OCR 노이즈 표준화 */
+        String[] tokens = s.split("\\s+");
+        String type = null;
+        StringBuilder item = new StringBuilder();
+
+        for (int i = 0; i < tokens.length; i++) {
+            String tk = tokens[i];
+            if (type == null && tk.endsWith("업")) {
+                type = tk;
+                for (int j = i + 1; j < tokens.length; j++) {
+                    if (item.length() > 0) item.append(' ');
+                    item.append(tokens[j]);
+                }
+                break;
+            }
+        }
+        if (type == null) return new String[]{null, s};
+        String itemStr = item.toString().trim();
+        return new String[]{type, itemStr.isEmpty() ? null : itemStr};
+    }
+
+    /* ============================ Utilities ============================ */
+
+    /** OCR/유사문자/공백 정리 및 라인 트림 */
     private String normalize(String s) {
         if (s == null) return "";
         String t = Normalizer.normalize(s, Normalizer.Form.NFKC);
@@ -264,73 +315,46 @@ public class ExtractServiceImpl implements ExtractService {
         t = t.replaceAll("\\s*:\\s*", ": ");
         t = t.replaceAll("[\\t\\f\\r]+", " ").replaceAll(" +", " ");
 
-        // 라인 트림
-        String[] lines = t.split("\\n");
         StringBuilder sb = new StringBuilder();
-        for (String ln : lines) {
+        for (String ln : t.split("\\n")) {
             String trimmed = ln.trim();
             if (!trimmed.isEmpty()) sb.append(trimmed).append("\n");
         }
         return sb.toString().trim();
     }
 
-    /** 라벨:값 (같은 줄) 추출 */
-    private String grabSingleLineValue(String text, List<String> labels, List<String> stops) {
-        for (String label : labels) {
-            Pattern p = Pattern.compile("(" + label + ")\\s*:\\s*([^\\n]+)");
-            Matcher m = p.matcher(text);
-            if (m.find()) {
-                String val = m.group(2).trim();
-                for (String stop : stops) {
-                    val = val.replaceAll("\\b" + stop + "\\b.*$", "").trim();
-                }
-                if (!val.isEmpty()) return val;
-            }
-        }
-        return null;
+    private String joinLines(String[] lines) {
+        if (lines.length == 1) return lines[0] == null ? "" : lines[0];
+        StringBuilder sb = new StringBuilder();
+        for (String l : lines) sb.append(l == null ? "" : l).append('\n');
+        return sb.toString();
     }
 
-    /** "정보통신업 소프트웨어개발" → ["정보통신업", "소프트웨어개발"] */
-    private String[] splitBusiTypeItem(String merged) {
-        String s = merged == null ? "" : merged.trim().replaceAll(" +", " ");
-        if (s.isEmpty()) return new String[] { null, null };
-
-        String[] tokens = s.split("\\s+");
-        String type = null;
-        StringBuilder item = new StringBuilder();
-
-        for (int i = 0; i < tokens.length; i++) {
-            String tk = tokens[i];
-            if (type == null && tk.endsWith("업")) {
-                type = tk;
-                for (int j = i + 1; j < tokens.length; j++) {
-                    if (item.length() > 0) item.append(' ');
-                    item.append(tokens[j]);
-                }
-                break;
-            }
-        }
-        if (type == null) return new String[] { null, s };
-
-        String itemStr = item.toString().trim();
-        if (itemStr.isEmpty()) itemStr = null;
-        return new String[] { type, itemStr };
+    private String removeAllSpaces(String s) {
+        return s == null ? "" : s.replaceAll("[\\s\\u00A0\\u2000-\\u200B]+", "");
+        // 일반/불가시 공백 모두 제거
     }
 
-    /** 끝 구두점 정리 */
+    private String safe(String s) { return s == null ? "" : s.trim(); }
+
     private String cleanTail(String v) {
         if (v == null) return null;
         String s = v.trim();
-        s = s.replaceAll("[\\p{Z}\\s]+$", "");
-        s = s.replaceAll("[:;|。，．、]+$", "");
+        s = s.replaceAll("[\\p{Z}\\s]+$", "");       // 끝 공백류
+        s = s.replaceAll("[:;|。，．、]+$", "");      // 끝 구두점
         return s.trim();
     }
 
-    private boolean isEmpty(String s) {
-        return s == null || s.trim().isEmpty();
+    private boolean isBlank(String s) { return s == null || s.trim().isEmpty(); }
+
+    private void setIfMatch(Matcher m, java.util.function.Consumer<Matcher> onMatch) {
+        if (m.find()) onMatch.accept(m);
     }
 
-    /** 최종 트림으로 데이터 청결 유지 */
+    private void setIfNotBlank(String val, java.util.function.Consumer<String> setter) {
+        if (!isBlank(val)) setter.accept(val);
+    }
+
     private void trimAll(ExtractDTO dto) {
         if (dto.getBrcNo() != null) dto.setBrcNo(dto.getBrcNo().trim());
         if (dto.getCorpName() != null) dto.setCorpName(dto.getCorpName().trim());
